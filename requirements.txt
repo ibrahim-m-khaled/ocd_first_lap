@@ -1,0 +1,8 @@
+numpy==2.5.0
+scipy==1.18.0
+matplotlib==3.11.0
+pybind11==3.1.0
+shapely==2.2.0
+quadprog==0.1.13
+gymnasium==1.4.0
+trajectory-planning-helpers @ git+https://github.com/TUMFTM/trajectory_planning_helpers.git@aa950f6045680366b789dbb855db8d59d54b1db5

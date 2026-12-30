@@ -1,0 +1,246 @@
+From 4bcf00efb63d99faf42f873548b6625930decb0e Mon Sep 17 00:00:00 2001
+From: Ibrahim Khaled <imk14@aub.edu.lb>
+Date: Mon, 19 Oct 2026 01:13:37 +0300
+Subject: [PATCH] Add optional four-way dampers, heave springs/dampers and
+ packers
+
+All three are off by default, which keeps the original OCD behaviour.
+---
+ .../vehicle_dynamics_equations.hpp            | 19 +++++
+ .../vehicle_dynamics_equations_impl.hpp       | 81 +++++++++++++++++++
+ .../vehicle_dynamics_model_impl.hpp           | 37 +++++++++
+ 3 files changed, 137 insertions(+)
+
+diff --git a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations.hpp b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations.hpp
+index 0509b56..00e041b 100644
+--- a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations.hpp
++++ b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations.hpp
+@@ -1,4 +1,6 @@
+ // Copyright 2026 Simon Sagmeister
++// Modified 2026 by the ocd_first_lap project (patches/0001): optional four-way dampers,
++// heave springs/dampers and packers, all off by default. Apache-2.0 like the original.
+ 
+ #pragma once
+ #include <math.h>
+@@ -85,6 +87,18 @@ class VehicleDynamicsDoubleTrackEqns
+     // Suspension geometry
+     tam::types::common::DataPerWheel<double> toe_out_rad;
+     tam::types::common::DataPerWheel<double> camber_out_rad;
++    // Optional four-way dampers; replace d_f / d_r when enabled (0 = off)
++    double four_way_damper_enabled;
++    double d_bump_slow_f, d_bump_fast_f, d_rebound_slow_f, d_rebound_fast_f, v_knee_f;
++    double d_bump_slow_r, d_bump_fast_r, d_rebound_slow_r, d_rebound_fast_r, v_knee_r;
++    // Optional heave (third) spring and damper per axle, acting on axle heave only (0 = off)
++    double heave_enabled;
++    double c_heave_f, c_heave_r;  // [N/m] axle force per metre of axle heave
++    double d_heave_f, d_heave_r;  // [N*s/m]
++    // Optional packers / bump stops per corner (0 = off)
++    double packer_enabled;
++    double packer_gap_f, packer_gap_r;  // [m] bump travel from static before contact
++    double c_packer_f, c_packer_r;      // [N/m]
+   };
+   // Variables that are directly calculated from the given parameters
+   struct DependentParameters
+@@ -141,6 +155,9 @@ class VehicleDynamicsDoubleTrackEqns
+     double_per_wheel_t suspension_spring_force_N{0, 0, 0, 0};
+     // Forces in the dampers
+     double_per_wheel_t suspension_damper_force_N{0, 0, 0, 0};
++    // Heave spring + damper and packer forces, same sign convention as the spring forces
++    double_per_wheel_t heave_force_N{0, 0, 0, 0};
++    double_per_wheel_t packer_force_N{0, 0, 0, 0};
+     // Torque on the tire because of rolling resistance
+     // They won't be explicitly considered for calculating the lateral acceleration
+     // since they will be considered as additional torque
+@@ -205,6 +222,8 @@ class VehicleDynamicsDoubleTrackEqns
+   void calculate_suspension_spring_force_N();
+   void calculate_suspension_damper_force_N();
+   void calculate_antiroll_bar_force_N();
++  void calculate_heave_force_N();
++  void calculate_packer_force_N();
+   void calculate_tire_rolling_resistance_N();
+   void calculate_axle_vertical_force_N();
+   void calculate_resulting_suspension_force_N();
+diff --git a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations_impl.hpp b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations_impl.hpp
+index c5aa98f..861acd4 100644
+--- a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations_impl.hpp
++++ b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations_impl.hpp
+@@ -1,7 +1,10 @@
+ // Copyright 2026 Simon Sagmeister
++// Modified 2026 by the ocd_first_lap project (patches/0001): optional four-way dampers,
++// heave springs/dampers and packers, all off by default. Apache-2.0 like the original.
+ #pragma once
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <limits>
+ 
+ #include "ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_equations.hpp"
+@@ -369,6 +372,32 @@ void VehicleDynamicsDoubleTrackEqns<TireModelT, AeroModelT>::calculate_suspensio
+     p_.d_r * imr_.suspension_damper_compression_speed_mps.rear_left;
+   imr_.suspension_damper_force_N.rear_right =
+     p_.d_r * imr_.suspension_damper_compression_speed_mps.rear_right;
++
++  if (p_.four_way_damper_enabled < 0.5) {
++    return;
++  }
++  // Piecewise-linear four-way damper (after Speed Dreams simuv5 susp.cpp, damperForce).
++  // OCD's damper speed is positive in extension (rebound) and negative in bump.
++  auto four_way = [](double v, double bump_slow, double bump_fast, double rebound_slow,
++                     double rebound_fast, double v_knee) {
++    double const slow = (v > 0.0) ? rebound_slow : bump_slow;
++    double const fast = (v > 0.0) ? rebound_fast : bump_fast;
++    double const av = std::abs(v);
++    return std::copysign(av < v_knee ? slow * av : slow * v_knee + fast * (av - v_knee), v);
++  };
++  auto const & v = imr_.suspension_damper_compression_speed_mps;
++  imr_.suspension_damper_force_N.front_left = four_way(
++    v.front_left, p_.d_bump_slow_f, p_.d_bump_fast_f, p_.d_rebound_slow_f, p_.d_rebound_fast_f,
++    p_.v_knee_f);
++  imr_.suspension_damper_force_N.front_right = four_way(
++    v.front_right, p_.d_bump_slow_f, p_.d_bump_fast_f, p_.d_rebound_slow_f, p_.d_rebound_fast_f,
++    p_.v_knee_f);
++  imr_.suspension_damper_force_N.rear_left = four_way(
++    v.rear_left, p_.d_bump_slow_r, p_.d_bump_fast_r, p_.d_rebound_slow_r, p_.d_rebound_fast_r,
++    p_.v_knee_r);
++  imr_.suspension_damper_force_N.rear_right = four_way(
++    v.rear_right, p_.d_bump_slow_r, p_.d_bump_fast_r, p_.d_rebound_slow_r, p_.d_rebound_fast_r,
++    p_.v_knee_r);
+ }
+ template <
+   tam::ocd::interfaces::concepts::TireModel TireModelT,
+@@ -385,6 +414,54 @@ void VehicleDynamicsDoubleTrackEqns<TireModelT, AeroModelT>::calculate_antiroll_
+   imr_.antiroll_bar_force_N.front_right = -imr_.antiroll_bar_force_N.front_left;
+   imr_.antiroll_bar_force_N.rear_right = -imr_.antiroll_bar_force_N.rear_left;
+ }
++template <
++  tam::ocd::interfaces::concepts::TireModel TireModelT,
++  tam::ocd::interfaces::concepts::AerodynamicsModel AeroModelT>
++void VehicleDynamicsDoubleTrackEqns<TireModelT, AeroModelT>::calculate_heave_force_N()
++{
++  imr_.heave_force_N = {0, 0, 0, 0};
++  if (p_.heave_enabled < 0.5) {
++    return;
++  }
++  // Axle heave = mean corner deflection from the static position (positive in extension, like
++  // the spring compression). Opposite corner motions cancel, so there is no roll stiffness.
++  // Half the axle force acts at each corner.
++  auto const & s = imr_.suspension_spring_compression_m;
++  auto const & s0 = imr_.suspension_spring_initial_compression_m;
++  auto const & v = imr_.suspension_damper_compression_speed_mps;
++  double const x_f = 0.5 * (s.front_left + s0.front_left + s.front_right + s0.front_right);
++  double const x_r = 0.5 * (s.rear_left + s0.rear_left + s.rear_right + s0.rear_right);
++  double const v_f = 0.5 * (v.front_left + v.front_right);
++  double const v_r = 0.5 * (v.rear_left + v.rear_right);
++  imr_.heave_force_N.front_left = 0.5 * (p_.c_heave_f * x_f + p_.d_heave_f * v_f);
++  imr_.heave_force_N.front_right = imr_.heave_force_N.front_left;
++  imr_.heave_force_N.rear_left = 0.5 * (p_.c_heave_r * x_r + p_.d_heave_r * v_r);
++  imr_.heave_force_N.rear_right = imr_.heave_force_N.rear_left;
++}
++template <
++  tam::ocd::interfaces::concepts::TireModel TireModelT,
++  tam::ocd::interfaces::concepts::AerodynamicsModel AeroModelT>
++void VehicleDynamicsDoubleTrackEqns<TireModelT, AeroModelT>::calculate_packer_force_N()
++{
++  imr_.packer_force_N = {0, 0, 0, 0};
++  if (p_.packer_enabled < 0.5) {
++    return;
++  }
++  // F = k_p * max(0, bump - gap), bump = travel from static towards compression. It pushes like a
++  // compressed spring, i.e. negative in OCD's spring-force convention.
++  auto packer = [](double s, double s0, double gap, double k) {
++    return -k * std::max(0.0, -(s + s0) - gap);
++  };
++  auto const & s = imr_.suspension_spring_compression_m;
++  auto const & s0 = imr_.suspension_spring_initial_compression_m;
++  imr_.packer_force_N.front_left =
++    packer(s.front_left, s0.front_left, p_.packer_gap_f, p_.c_packer_f);
++  imr_.packer_force_N.front_right =
++    packer(s.front_right, s0.front_right, p_.packer_gap_f, p_.c_packer_f);
++  imr_.packer_force_N.rear_left = packer(s.rear_left, s0.rear_left, p_.packer_gap_r, p_.c_packer_r);
++  imr_.packer_force_N.rear_right =
++    packer(s.rear_right, s0.rear_right, p_.packer_gap_r, p_.c_packer_r);
++}
+ template <
+   tam::ocd::interfaces::concepts::TireModel TireModelT,
+   tam::ocd::interfaces::concepts::AerodynamicsModel AeroModelT>
+@@ -434,6 +511,8 @@ void VehicleDynamicsDoubleTrackEqns<
+     (  imr_.suspension_spring_force_N.tire_in \
+     + imr_.suspension_damper_force_N.tire_in \
+     + imr_.antiroll_bar_force_N.tire_in \
++    + imr_.heave_force_N.tire_in \
++    + imr_.packer_force_N.tire_in \
+     + imr_.axle_vertical_force_N.tire_in \
+     )
+ 
+@@ -606,6 +685,8 @@ void VehicleDynamicsDoubleTrackEqns<TireModelT, AeroModelT>::calculate_intermedi
+   calculate_suspension_spring_force_N();
+   calculate_suspension_damper_force_N();
+   calculate_antiroll_bar_force_N();
++  calculate_heave_force_N();
++  calculate_packer_force_N();
+   calculate_tire_rolling_resistance_N();
+   calculate_axle_vertical_force_N();
+   calculate_resulting_suspension_force_N();
+diff --git a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_model_impl.hpp b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_model_impl.hpp
+index 876a5a5..c847c82 100644
+--- a/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_model_impl.hpp
++++ b/lib/ocd_vehicle_dynamics_double_track_cpp/include/ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_model_impl.hpp
+@@ -1,7 +1,10 @@
+ // Copyright 2026 Simon Sagmeister
++// Modified 2026 by the ocd_first_lap project (patches/0001): optional four-way dampers,
++// heave springs/dampers and packers, all off by default. Apache-2.0 like the original.
+ #pragma once
+ 
+ #include <string>
++#include <tuple>
+ #include <vector>
+ 
+ #include "ocd_vehicle_dynamics_double_track_cpp/vehicle_dynamics_model.hpp"
+@@ -150,6 +153,8 @@ void VehicleDynamicsDoubleTrackModel<TireModelT, AeroModelT>::register_log_signa
+   logger_->log("imr/suspension_damper_compression_speed_mps", &eqns_.imr_.suspension_damper_compression_speed_mps); // NOLINT
+   logger_->log("imr/suspension_spring_force_N", &eqns_.imr_.suspension_spring_force_N);
+   logger_->log("imr/suspension_damper_force_N", &eqns_.imr_.suspension_damper_force_N);
++  logger_->log("imr/heave_force_N", &eqns_.imr_.heave_force_N);
++  logger_->log("imr/packer_force_N", &eqns_.imr_.packer_force_N);
+   logger_->log("imr/axle_vertical_force_N", &eqns_.imr_.axle_vertical_force_N);
+   logger_->log("imr/resulting_suspension_force_N", &eqns_.imr_.resulting_suspension_force_N);
+   logger_->log("imr/resulting_vertical_force_on_wheel_N", &eqns_.imr_.resulting_vertical_force_on_wheel_N); // NOLINT
+@@ -237,6 +242,38 @@ void VehicleDynamicsDoubleTrackModel<TireModelT, AeroModelT>::declare_parameters
+   p_def_d("suspension.camber_out_rad.rear_left", 0.0, &eqns_.p_.camber_out_rad.rear_left);
+   p_def_d("suspension.camber_out_rad.rear_right", 0.0, &eqns_.p_.camber_out_rad.rear_right);
+ 
++  // Optional four-way dampers, heave springs and packers (all off by default)
++  p_def_d(
++    "suspension.four_way_damper.enabled", 0.0, &eqns_.p_.four_way_damper_enabled,
++    "1 replaces the linear dampers with piecewise-linear bump/rebound slow/fast dampers");
++  for (auto const & [axle, bs, bf, rs, rf, knee] :
++       {std::tuple{"front", &eqns_.p_.d_bump_slow_f, &eqns_.p_.d_bump_fast_f,
++                   &eqns_.p_.d_rebound_slow_f, &eqns_.p_.d_rebound_fast_f, &eqns_.p_.v_knee_f},
++        std::tuple{"rear", &eqns_.p_.d_bump_slow_r, &eqns_.p_.d_bump_fast_r,
++                   &eqns_.p_.d_rebound_slow_r, &eqns_.p_.d_rebound_fast_r, &eqns_.p_.v_knee_r}}) {
++    std::string const prefix = "suspension.four_way_damper.";
++    std::string const a = axle;
++    p_def_d(prefix + "bump_slow_Nspm." + a, 1000.0, bs, "Below the knee speed");
++    p_def_d(prefix + "bump_fast_Nspm." + a, 1000.0, bf, "Above the knee speed");
++    p_def_d(prefix + "rebound_slow_Nspm." + a, 1000.0, rs, "Below the knee speed");
++    p_def_d(prefix + "rebound_fast_Nspm." + a, 1000.0, rf, "Above the knee speed");
++    p_def_d(prefix + "knee_speed_mps." + a, 0.05, knee, "Slow/fast transition speed");
++  }
++  p_def_d(
++    "suspension.heave.enabled", 0.0, &eqns_.p_.heave_enabled,
++    "1 adds a heave spring and damper per axle acting on mean axle travel");
++  p_def_d("suspension.heave.spring_stiffness_Npm.front", 0.0, &eqns_.p_.c_heave_f);
++  p_def_d("suspension.heave.spring_stiffness_Npm.rear", 0.0, &eqns_.p_.c_heave_r);
++  p_def_d("suspension.heave.damper_coefficient_Nspm.front", 0.0, &eqns_.p_.d_heave_f);
++  p_def_d("suspension.heave.damper_coefficient_Nspm.rear", 0.0, &eqns_.p_.d_heave_r);
++  p_def_d(
++    "suspension.packer.enabled", 0.0, &eqns_.p_.packer_enabled,
++    "1 adds packers F = k * max(0, bump travel from static - gap) per corner");
++  p_def_d("suspension.packer.gap_m.front", 0.03, &eqns_.p_.packer_gap_f);
++  p_def_d("suspension.packer.gap_m.rear", 0.03, &eqns_.p_.packer_gap_r);
++  p_def_d("suspension.packer.stiffness_Npm.front", 500000.0, &eqns_.p_.c_packer_f);
++  p_def_d("suspension.packer.stiffness_Npm.rear", 500000.0, &eqns_.p_.c_packer_r);
++
+   // Tire characteristics
+   p_def_d("tire.rolling_radius_m.front", 0.3, &eqns_.p_.rr_w_f, "At 20 mps");  // [m]@20mps
+   p_def_d("tire.rolling_radius_m.rear", 0.3, &eqns_.p_.rr_w_r, "At 20 mps");   // [m]@20mps
